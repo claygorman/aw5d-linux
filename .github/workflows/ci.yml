@@ -5,14 +5,21 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.x"]  # the documented minimum, and the latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: ${{ matrix.python-version }}
       - name: Byte-compile the driver
         run: python -m py_compile aw5d_lcd.py
       - name: Unit tests
@@ -20,7 +27,9 @@ jobs:
       - name: Lint driver (ruff — pyflakes rules)
         run: pipx run ruff check --select F aw5d_lcd.py
       - name: Shell syntax check
-        run: bash -n install.sh
+        run: bash -n install.sh && bash -n bootstrap.sh
+      - name: Shell lint (shellcheck)
+        run: shellcheck install.sh bootstrap.sh
       - name: Installer smoke test (no recursion; completes once)
         run: |
           tmp=$(mktemp -d); mkdir -p "$tmp/bin"

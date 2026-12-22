@@ -5,6 +5,44 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- **`self-update` and `bootstrap.sh` no longer delete or reset your files.** With `AW5D_SRC_DIR`
+  pointing at a directory that wasn't a git checkout, both ran `rm -rf` on it; pointing at a
+  checkout with local work, both discarded it. They now stop with an explanation instead.
+- **`--device` refuses anything that isn't an AW5-vendor `hidraw` node.** It used to write the
+  report to whatever it was given, including ordinary files and other HID devices.
+- **Updating by re-running the installer now restarts the service**; it kept running the old code.
+- **Temperature stuck at 0 after boot**, when the service started before the sensor driver had
+  loaded, and **frames stopping for good after the sensor was renumbered** (driver reload,
+  suspend/resume): the sensor is now searched for again in both cases.
+- **CPU usage was overstated while a VM was running** (guest time was counted twice).
+- An interval of `nan` or `inf` crash-looped the service; a non-numeric `AW5D_INTERVAL` was
+  ignored silently and now warns.
+- A HID device with an undecodable name crashed the driver.
+- `doctor` and `list` crashed if the temperature sensor couldn't be read; `self-update` crashed
+  without `systemctl`; a stop signal during startup produced a traceback.
+- `install.sh`: failed at the last step when `$USER` was unset; could tie the service to a
+  virtualenv's Python that is later deleted. The udev rule now goes in first, so declining the
+  password prompt leaves nothing half-installed.
+- `bootstrap.sh` runs nothing if its download is cut off part-way.
+- udev rule: dropped `TAG+="uaccess"`, which has no effect in a rules file numbered 99.
+
+### Changed
+- **About a third of the CPU time per frame** (16 threads): sensor files stay open and are re-read
+  in place, instead of being found, opened and closed every second. The service also lets the
+  kernel batch its wakeups.
+- A failure that persists (such as an unplugged cooler) is logged once, not on every retry.
+- The service is sandboxed: no new privileges, no network sockets, no namespaces.
+- Re-installing no longer asks for a password if the udev rule is unchanged.
+
+### Added
+- **Support for `3402:0406` ("Levelplay") coolers**, which use a different protocol: five pages of
+  feature report `0x07`. The driver reads the device's report descriptor to find the display
+  interface and choose the protocol, and sends nothing to a device that declares neither.
+- Installs on systems without systemd (you start `aw5d-lcd` yourself) and with `doas`.
+- Clock speed falls back to `/proc/cpuinfo` without a cpufreq driver; `cpu_thermal` sensors work.
+- CI runs on Python 3.8 as well as the latest, and lints the shell scripts.
+
 ## [1.1.2] - 2026-07-07
 
 ### Fixed

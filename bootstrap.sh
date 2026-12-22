@@ -14,21 +14,35 @@ set -euo pipefail
 REPO_URL="https://github.com/claygorman/aw5d-linux"
 SRC_DIR="${AW5D_SRC_DIR:-$HOME/.local/share/aw5d-lcd-src}"
 
-echo "[aw5d-lcd] installing from ${REPO_URL}"
+# Everything runs from main(), called on the last line, so that a download cut off
+# part-way through `curl | bash` runs nothing at all.
+main() {
+    echo "[aw5d-lcd] installing from ${REPO_URL}"
 
-if ! command -v git >/dev/null 2>&1; then
-    echo "[aw5d-lcd] error: 'git' is required (it ships on Bazzite). Install it, or" >&2
-    echo "           clone the repo manually and run ./install.sh" >&2
-    exit 1
-fi
+    if ! command -v git >/dev/null 2>&1; then
+        echo "[aw5d-lcd] error: 'git' is required (it ships on Bazzite). Install it, or" >&2
+        echo "           clone the repo manually and run ./install.sh" >&2
+        exit 1
+    fi
 
-if [ -d "${SRC_DIR}/.git" ]; then
-    echo "[aw5d-lcd] updating existing checkout in ${SRC_DIR}"
-    git -C "${SRC_DIR}" fetch --depth 1 -q origin main
-    git -C "${SRC_DIR}" reset --hard -q origin/main
-else
-    rm -rf "${SRC_DIR}"
-    git clone --depth 1 -q "${REPO_URL}" "${SRC_DIR}"
-fi
+    if [ -d "${SRC_DIR}/.git" ]; then
+        local changes commits
+        changes="$(git -C "${SRC_DIR}" status --porcelain)"
+        commits="$(git -C "${SRC_DIR}" rev-list origin/main..HEAD)"
+        if [ -n "${changes}${commits}" ]; then
+            echo "[aw5d-lcd] error: ${SRC_DIR} has local changes or commits, which updating" >&2
+            echo "           would discard. Move them elsewhere first, then retry." >&2
+            exit 1
+        fi
+        echo "[aw5d-lcd] updating existing checkout in ${SRC_DIR}"
+        git -C "${SRC_DIR}" fetch --depth 1 -q origin main
+        git -C "${SRC_DIR}" reset --hard -q origin/main
+    else
+        # git itself refuses to clone into a directory that already has content.
+        git clone --depth 1 -q "${REPO_URL}" "${SRC_DIR}"
+    fi
 
-exec bash "${SRC_DIR}/install.sh" "$@"
+    exec bash "${SRC_DIR}/install.sh" "$@"
+}
+
+main "$@"
