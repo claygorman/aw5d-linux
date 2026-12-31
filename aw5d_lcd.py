@@ -2,7 +2,7 @@
 """
 aw5d-lcd — drive the iBUYPOWER AW5D AIO cooler's round LCD from Linux.
 
-The AW5D liquid cooler (USB ``3402:0407``) exposes its round display as a plain
+The AW5D liquid cooler (USB ``3402:0407`` or ``3402:0406``) exposes its round display as a plain
 USB-HID device that binds to ``hid-generic`` at ``/dev/hidrawN``.  The stock
 "digital gauge" theme (big temperature number, spinning fan, coloured arc/bars)
 is drawn and *animated by the cooler's own firmware* — the host does not stream
@@ -20,6 +20,9 @@ an image for it.  All the host has to do is push **one 64-byte HID output report
     byte 11     = green usage-bar level  (cosmetic, tracks usage)
     byte 12     = 0xF0 normal / 0xF9 under high load (styling flag)
     bytes 13-63 = 0x00 padding
+
+That is the ``3402:0407``.  The ``3402:0406`` takes the same readings in a different
+shape: five pages of HID feature report 0x07 (see ``build_pages``).
 
 There is **no handshake / wake / init packet** — open the hidraw node and write.
 (Confirmed by capturing the vendor helper's full connect sequence: the only
@@ -41,19 +44,32 @@ running user (see udev/99-aw5d-lcd.rules).
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import glob
 import os
 import re
-import shutil
 import signal
+import stat
 import sys
 import time
 
 VENDOR_ID = 0x3402
-PRODUCT_ID = 0x0407
+# 0407 ("CoolerMaster") is the unit the 0x10 protocol was captured from.  0406 ("Levelplay")
+# is a different design with its own protocol (see build_pages).  Keep in step with udev/99-aw5d-lcd.rules, which grants access by ID.
+CONFIRMED_PID = 0x0407
+PRODUCT_IDS = (0x0407, 0x0406)
+DEVICE_IDS = " or ".join(f"{VENDOR_ID:04x}:{pid:04x}" for pid in PRODUCT_IDS)  # for messages
 
 REPORT_ID = 0x10
 REPORT_LEN = 64  # report id + 63 payload bytes
+
+PAGE_REPORT_ID = 0x07  # 0406: feature report, sent as five pages
+PAGE_GAP = 0.015       # seconds between those pages
+
+# The two protocols
+STATUS_REPORT = "output report 0x10"
+PAGED_REPORT = "feature report 0x07"
 
 __version__ = "1.1.2"
 REPO_URL = "https://github.com/claygorman/aw5d-linux"
@@ -62,6 +78,43 @@ REPO_URL = "https://github.com/claygorman/aw5d-linux"
 DEFAULT_INTERVAL = 1.0
 MIN_USEFUL_INTERVAL = 0.5  # below this, pushing adds USB/CPU traffic with no visible gain
 MIN_INTERVAL = 0.05        # hard floor to avoid a busy loop
+MAX_INTERVAL = 3600.0      # hard ceiling; also catches "inf", which time.sleep() rejects
+
+SENSOR_RETRY = 10.0        # seconds between searches while no temperature sensor exists
+
+# Kernel filesystem roots (module-level so the tests can point them at a fake tree).
+SYSFS = "/sys"
+PROCFS = "/proc"
+
+# --------------------------------------------------------------------------- #
+# Kernel file access
+# --------------------------------------------------------------------------- #
+
+_open_fds: dict[str, int] = {}
+
+
+def _read_once(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _read_live(path: str) -> bytes:
+    """Read the start of a sysfs/procfs file, keeping it open between calls.
+
+    Reading at offset 0 makes the kernel regenerate the value, so sampling costs
+    one syscall per file rather than open + fstat + read + close.  It is also
+    safer: an open fd stays tied to the sensor it was opened on.  If that sensor
+    goes away the read fails, instead of silently returning whichever chip has
+    since been given the same hwmonN number.
+    """
+    fd = _open_fds.get(path)
+    if fd is None:
+        fd = _open_fds[path] = os.open(path, os.O_RDONLY)
+    try:
+        return os.pread(fd, 512, 0)
+    except OSError:
+        os.close(_open_fds.pop(path))
+        raise
 
 # --------------------------------------------------------------------------- #
 # Device discovery
@@ -70,17 +123,77 @@ MIN_INTERVAL = 0.05        # hard floor to avoid a busy loop
 _HID_ID_RE = re.compile(r"HID_ID=[0-9A-Fa-f]+:0*([0-9A-Fa-f]+):0*([0-9A-Fa-f]+)")
 
 
-def find_hidraw(vid: int = VENDOR_ID, pid: int = PRODUCT_ID) -> str | None:
-    """Return ``/dev/hidrawN`` for the first HID node matching *vid*:*pid*."""
-    for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-        uevent = os.path.join(path, "device", "uevent")
-        try:
-            with open(uevent) as fh:
-                data = fh.read()
-        except OSError:
+def _hid_ids(uevent: str) -> tuple[int, int] | None:
+    """Return (vendor, product) from a HID device's ``uevent`` file, if it is one."""
+    try:
+        # Decode leniently: HID_NAME is free text from *any* attached HID device,
+        # and one badly encoded name must not take the driver down.
+        data = _read_once(uevent).decode("ascii", "replace")
+    except OSError:
+        return None
+    m = _HID_ID_RE.search(data)
+    return (int(m.group(1), 16), int(m.group(2), 16)) if m else None
+
+
+def _writable_reports(descriptor: bytes) -> set[tuple[str, int, int]]:
+    """Return the (kind, usage page, report ID) of each output/feature report declared."""
+    found = set()
+    page = report_id = i = 0
+    while i < len(descriptor):
+        prefix = descriptor[i]
+        if prefix == 0xFE:  # long item: its data length is in the next byte
+            i += 3 + (descriptor[i + 1] if i + 1 < len(descriptor) else 0)
             continue
-        m = _HID_ID_RE.search(data)
-        if m and int(m.group(1), 16) == vid and int(m.group(2), 16) == pid:
+        size = (0, 1, 2, 4)[prefix & 3]
+        value = int.from_bytes(descriptor[i + 1:i + 1 + size], "little")
+        tag = prefix & 0xFC
+        if tag == 0x04:
+            page = value
+        elif tag == 0x84:
+            report_id = value
+        elif tag == 0x90:
+            found.add(("output", page, report_id))
+        elif tag == 0xB0:
+            found.add(("feature", page, report_id))
+        i += 1 + size
+    return found
+
+
+def _device_reports(hid_dir: str) -> set[tuple[str, int, int]]:
+    try:
+        return _writable_reports(_read_once(os.path.join(hid_dir, "report_descriptor")))
+    except OSError:
+        return set()
+
+
+def _choose_protocol(hid_dir: str, pid: int) -> str | None:
+    """Return which protocol this device speaks, or None if it is neither.
+
+    Variants can be a different design behind the same vendor ID, so ask the device:
+    nothing is sent to it unless its report descriptor declares the report we would send
+    (the unit the 0x10 protocol was captured from is taken as read).
+    """
+    if pid == CONFIRMED_PID:
+        return STATUS_REPORT
+    reports = _device_reports(hid_dir)
+    if ("feature", 0xFF01, PAGE_REPORT_ID) in reports:
+        return PAGED_REPORT
+    if any(kind == "output" and rid == REPORT_ID for kind, _, rid in reports):
+        return STATUS_REPORT
+    return None
+
+
+def find_hidraw() -> str | None:
+    """Return ``/dev/hidrawN`` for the first HID node that is a supported cooler's display."""
+    for path in sorted(glob.glob(f"{SYSFS}/class/hidraw/hidraw*")):
+        hid_dir = os.path.join(path, "device")
+        ids = _hid_ids(os.path.join(hid_dir, "uevent"))
+        if not ids or ids[0] != VENDOR_ID or ids[1] not in PRODUCT_IDS:
+            continue
+        # 0406 also has a keyboard interface.  The display is the one with a writable
+        # report on a vendor-defined usage page.
+        if ids[1] == CONFIRMED_PID or any(
+                page >= 0xFF00 for _, page, _ in _device_reports(hid_dir)):
             return "/dev/" + os.path.basename(path)
     return None
 
@@ -91,7 +204,7 @@ def find_hidraw(vid: int = VENDOR_ID, pid: int = PRODUCT_ID) -> str | None:
 
 # hwmon driver names that expose the CPU package/Tctl temperature, in order of
 # preference for an AMD Ryzen box (this cooler ships on AMD builds).
-_CPU_HWMON_NAMES = ("k10temp", "zenpower", "coretemp")
+_CPU_HWMON_NAMES = ("k10temp", "zenpower", "coretemp", "cpu_thermal")
 # label substrings that identify the "whole CPU" temperature within that chip
 _CPU_TEMP_LABELS = ("tctl", "tdie", "package", "cpu")
 
@@ -99,18 +212,16 @@ _CPU_TEMP_LABELS = ("tctl", "tdie", "package", "cpu")
 def find_cpu_temp_input() -> str | None:
     """Locate the sysfs ``tempN_input`` for the CPU package temperature."""
     for name_pref in _CPU_HWMON_NAMES:
-        for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        for hw in sorted(glob.glob(f"{SYSFS}/class/hwmon/hwmon*")):
             try:
-                with open(os.path.join(hw, "name")) as fh:
-                    if fh.read().strip() != name_pref:
-                        continue
+                if _read_once(os.path.join(hw, "name")).strip() != name_pref.encode():
+                    continue
             except OSError:
                 continue
             # Prefer an input whose label matches a "whole CPU" temperature.
             for label_path in sorted(glob.glob(os.path.join(hw, "temp*_label"))):
                 try:
-                    with open(label_path) as fh:
-                        label = fh.read().strip().lower()
+                    label = _read_once(label_path).decode("ascii", "replace").lower()
                 except OSError:
                     continue
                 if any(key in label for key in _CPU_TEMP_LABELS):
@@ -125,16 +236,16 @@ def find_cpu_temp_input() -> str | None:
 
 
 def read_temp_c(path: str) -> float:
-    with open(path) as fh:
-        return int(fh.read().strip()) / 1000.0
+    return int(_read_live(path)) / 1000.0
 
 
 def read_cpu_times() -> tuple[int, int]:
     """Return (total_jiffies, idle_jiffies) from the aggregate ``/proc/stat`` line."""
-    with open("/proc/stat") as fh:
-        fields = fh.readline().split()
-    vals = [int(x) for x in fields[1:]]
-    # user nice system idle iowait irq softirq steal guest guest_nice
+    fields = _read_live(f"{PROCFS}/stat").split(b"\n", 1)[0].split()
+    # user nice system idle iowait irq softirq steal [guest guest_nice]
+    # The guest fields are dropped: the kernel already counts them in user/nice,
+    # so including them would overstate usage while a VM is running.
+    vals = [int(x) for x in fields[1:9]]
     idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
     return sum(vals), idle
 
@@ -147,18 +258,33 @@ def cpu_usage_pct(prev: tuple[int, int], now: tuple[int, int]) -> float:
     return max(0.0, min(100.0, 100.0 * (dtotal - didle) / dtotal))
 
 
+_freq_paths: list[str] = []
+
+
 def read_avg_mhz() -> int:
     """Average current core clock across all CPUs, in MHz (0 if unavailable)."""
+    global _freq_paths
+    if not _freq_paths:
+        _freq_paths = glob.glob(
+            f"{SYSFS}/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
     freqs = []
-    for f in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"):
+    for path in _freq_paths:
         try:
-            with open(f) as fh:
-                freqs.append(int(fh.read().strip()))
-        except OSError:
+            freqs.append(int(_read_live(path)))
+        except (OSError, ValueError):  # e.g. a core that is offline
             pass
-    if not freqs:
+    if freqs:
+        return int(round(sum(freqs) / len(freqs) / 1000.0))  # kHz -> MHz
+
+    # No cpufreq driver (some VMs/kernels/BIOS settings), or it was just swapped
+    # out: search again next time, and use /proc/cpuinfo meanwhile (x86 only).
+    _freq_paths = []
+    try:
+        mhz = [float(x) for x in
+               re.findall(rb"^cpu MHz\s*:\s*([\d.]+)", _read_once(f"{PROCFS}/cpuinfo"), re.M)]
+    except (OSError, ValueError):
         return 0
-    return int(round(sum(freqs) / len(freqs) / 1000.0))  # kHz -> MHz
+    return int(round(sum(mhz) / len(mhz))) if mhz else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +323,48 @@ def build_packet(usage: float, mhz: int, temp: float) -> bytes:
     return bytes(pkt)
 
 
+def _notches(value: float, low: float, high: float, notches: int) -> int:
+    """Scale *value* within low..high to a gauge level of 0..notches."""
+    return max(0, min(notches, int(round((value - low) / (high - low) * notches))))
+
+
+def build_pages(usage: float, mhz: int, temp: float) -> list[bytes]:
+    """Build the five report-0x07 pages that make up one refresh of a 3402:0406.
+
+    Byte 1 is the page number.  Numbers are sent as one decimal digit per byte (the panel
+    reads the low nibble), so temperature and usage stop at 99.  The gauges and the fan
+    icon are cosmetic: their scales are ours, chosen to look sensible.
+    """
+    u = max(0, min(100, int(round(usage))))
+    m = max(0, min(9999, int(round(mhz))))
+    t = max(0, min(99, int(round(temp))))
+    load = min(u, 99)
+
+    pages = [bytearray(REPORT_LEN) for _ in range(5)]
+    for n, page in enumerate(pages):
+        page[0], page[1] = PAGE_REPORT_ID, n
+
+    pages[0][3], pages[0][4] = divmod(t, 10)         # temperature: the big number
+    pages[0][5] = (load // 10) << 4                  # copy of the usage tens digit
+    pages[0][7] = _notches(t, 20, 100, 12)           # blue arc
+    pages[1][3], pages[1][4] = divmod(load, 10)      # usage %
+    pages[1][6] = _notches(u, 0, 100, 6)             # green usage bar
+    pages[1][7] = 0x01                               # constant, meaning unknown
+    pages[2][3], pages[2][4] = 0x02, 0x04            # constants, meaning unknown
+    pages[3][2:6] = bytes(int(d) for d in f"{m:04d}")  # clock, MHz
+    pages[3][6] = _notches(m, 0, 6000, 9)            # orange clock bar
+    pages[4][3], pages[4][4] = 0x09, 0x09            # constants, meaning unknown
+    pages[4][6] = min(4, 1 + u // 25)                # fan icon speed, 1 (slow) to 4 (fast)
+    return [bytes(page) for page in pages]
+
+
+def build_frames(protocol: str, usage: float, mhz: int, temp: float) -> list[bytes]:
+    """Build everything that has to be sent for one refresh."""
+    if protocol == PAGED_REPORT:
+        return build_pages(usage, mhz, temp)
+    return [build_packet(usage, mhz, temp)]
+
+
 # --------------------------------------------------------------------------- #
 # Driver loop
 # --------------------------------------------------------------------------- #
@@ -214,8 +382,50 @@ def _install_signal_handlers() -> None:
     signal.signal(signal.SIGTERM, handler)
 
 
-def open_device(path: str) -> int:
-    return os.open(path, os.O_WRONLY)
+def device_protocol(path: str) -> str:
+    """Return the protocol of the cooler at *path*; raise OSError if it isn't one.
+
+    hidrawN numbers move between boots and replugs, so a fixed ``--device`` can end
+    up naming a keyboard, and a typo can name any file at all.  Refuse those rather
+    than write to them.  Other products from the same vendor are allowed if they
+    declare a report we know, so that untested AW5 variants can be tried.
+    """
+    st = os.stat(path)
+    ids = None
+    if stat.S_ISCHR(st.st_mode):
+        hid_dir = f"{SYSFS}/dev/char/{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}/device"
+        ids = _hid_ids(f"{hid_dir}/uevent")
+    if ids is None:
+        raise OSError(errno.ENODEV, "not a hidraw device, refusing to write to it")
+    name = f"{ids[0]:04x}:{ids[1]:04x}"
+    if ids[0] != VENDOR_ID:
+        raise OSError(errno.ENODEV, f"HID device {name} is not an AW5 cooler "
+                                    f"(vendor {VENDOR_ID:04x}), refusing to write to it")
+    protocol = _choose_protocol(hid_dir, ids[1])
+    if protocol is None:
+        raise OSError(errno.ENOTSUP, f"this interface of {name} accepts no display report "
+                                     "known to this driver, refusing to write to it")
+    if ids[1] not in PRODUCT_IDS:
+        log(f"NOTE: {name} is an untested variant")
+    return protocol
+
+
+def open_device(path: str) -> tuple[int, str]:
+    """Open the cooler at *path*, returning (fd, protocol)."""
+    protocol = device_protocol(path)
+    return os.open(path, os.O_RDWR if protocol == PAGED_REPORT else os.O_WRONLY), protocol
+
+
+def send_frames(fd: int, protocol: str, frames: list[bytes]) -> None:
+    """Send one refresh, as built by :func:`build_frames`."""
+    if protocol == STATUS_REPORT:
+        os.write(fd, frames[0])
+        return
+    for n, frame in enumerate(frames):
+        if n:
+            time.sleep(PAGE_GAP)
+        # HIDIOCSFEATURE(len) from <linux/hidraw.h>: _IOC(READ|WRITE, 'H', 0x06, len)
+        fcntl.ioctl(fd, 0xC0004806 | len(frame) << 16, frame)
 
 
 def log(msg: str, *, verbose: bool = True) -> None:
@@ -223,33 +433,40 @@ def log(msg: str, *, verbose: bool = True) -> None:
         print(f"[aw5d-lcd] {msg}", flush=True)
 
 
+def _checked_interval(interval: float) -> float:
+    """Return a usable interval, warning if *interval* had to be changed or is wasteful."""
+    if interval != interval:  # NaN compares false with everything, so test it first
+        log(f"WARNING: interval is not a number; using {DEFAULT_INTERVAL}s")
+        return DEFAULT_INTERVAL
+    if interval < MIN_INTERVAL:
+        log(f"WARNING: interval {interval}s is too low; clamping to {MIN_INTERVAL}s "
+            "(0 would busy-loop the CPU)")
+        return MIN_INTERVAL
+    if interval > MAX_INTERVAL:
+        log(f"WARNING: interval {interval}s is too high; clamping to {MAX_INTERVAL}s")
+        return MAX_INTERVAL
+    if interval < MIN_USEFUL_INTERVAL:
+        log(f"NOTE: interval {interval}s is below the panel's ~1 Hz refresh — this adds "
+            "USB/CPU traffic with no visible benefit. ~1s is ideal; 2-5s is fine and lighter.")
+    return interval
+
+
 def run(args: argparse.Namespace) -> int:
-    _install_signal_handlers()
-
-    # Guard the update interval. The panel only refreshes ~1 Hz, so very small
-    # intervals just burn USB/CPU for no visible benefit; 0 would busy-loop.
-    if args.interval < MIN_INTERVAL:
-        log(f"WARNING: interval {args.interval}s is too low; clamping to {MIN_INTERVAL}s "
-            "(0 would busy-loop the CPU)", verbose=True)
-        args.interval = MIN_INTERVAL
-    elif args.interval < MIN_USEFUL_INTERVAL:
-        log(f"NOTE: interval {args.interval}s is below the panel's ~1 Hz refresh — this adds "
-            "USB/CPU traffic with no visible benefit. ~1s is ideal; 2-5s is fine and lighter.",
-            verbose=True)
-
-    temp_input = args.temp_input or find_cpu_temp_input()
-    if not temp_input:
-        log("WARNING: no CPU temperature sensor found (k10temp/zenpower/coretemp); "
-            "temperature will read 0", verbose=True)
-
-    def sample(prev_times):
-        now_times = read_cpu_times()
-        usage = cpu_usage_pct(prev_times, now_times)
-        mhz = read_avg_mhz()
-        temp = read_temp_c(temp_input) if temp_input else 0.0
-        return now_times, usage, mhz, temp
+    interval = _checked_interval(args.interval)
 
     fd = -1
+    protocol = STATUS_REPORT
+    prev_times = (0, 0)
+    temp_input = args.temp_input
+    next_search = 0.0  # time.monotonic() after which to look for a sensor again
+    last_problem = None
+
+    def problem(msg: str) -> None:
+        """Log a failure once, not on every retry (a missing cooler can last for days)."""
+        nonlocal last_problem
+        if msg != last_problem:
+            log(msg)
+            last_problem = msg
 
     def close_fd():
         nonlocal fd
@@ -260,12 +477,29 @@ def run(args: argparse.Namespace) -> int:
                 pass
             fd = -1
 
-    # Seed a first /proc/stat sample so usage is meaningful (tolerate a bad read).
-    try:
-        prev_times = read_cpu_times()
-    except (OSError, ValueError, IndexError):
-        prev_times = (0, 0)
-    time.sleep(min(0.25, args.interval))
+    def read_temp() -> float:
+        """CPU temperature, or 0 while the machine has no sensor we recognise."""
+        nonlocal temp_input, next_search
+        if not temp_input and time.monotonic() >= next_search:
+            # Search repeatedly: at boot this can start before k10temp has loaded.
+            first = next_search == 0.0
+            next_search = time.monotonic() + SENSOR_RETRY
+            temp_input = find_cpu_temp_input()
+            if temp_input:
+                log(f"temperature sensor: {temp_input}")
+            elif first:
+                log("WARNING: no CPU temperature sensor found "
+                    f"({'/'.join(_CPU_HWMON_NAMES)}); temperature will read 0 until one appears")
+        if not temp_input:
+            return 0.0
+        try:
+            return read_temp_c(temp_input)
+        except (OSError, ValueError):
+            if not args.temp_input:
+                # hwmonN can be renumbered (driver reload, suspend/resume): search again.
+                temp_input = None
+                next_search = 0.0
+            raise
 
     def one_cycle() -> bool:
         """Read sensors + send one frame. Returns True iff a frame was sent (or dry-run).
@@ -273,46 +507,63 @@ def run(args: argparse.Namespace) -> int:
         A transient sensor error just skips this frame (the daemon must survive
         e.g. hwmon renumbering on suspend/resume) rather than crashing.
         """
-        nonlocal prev_times, fd
+        nonlocal prev_times, fd, protocol, last_problem
         try:
-            prev_times, usage, mhz, temp = sample(prev_times)
+            now_times = read_cpu_times()
+            usage = cpu_usage_pct(prev_times, now_times)
+            prev_times = now_times
+            mhz = read_avg_mhz()
+            temp = read_temp()
         except (OSError, ValueError, IndexError) as exc:
-            log(f"sensor read failed ({exc}); skipping this frame")
+            problem(f"sensor read failed ({exc}); skipping frames until it recovers")
             return False
-        pkt = build_packet(usage, mhz, temp)
-        if args.verbose or args.dry_run:
-            log(f"usage={usage:5.1f}%  mhz={mhz:5d}  temp={temp:5.1f}C  ->  " + pkt[:13].hex(" "))
-        if args.dry_run:
-            return True
         if fd < 0:
             dev_path = args.device or find_hidraw()
-            if not dev_path:
-                log(f"device {VENDOR_ID:04x}:{PRODUCT_ID:04x} not found")
+            if not dev_path and not args.dry_run:
+                problem(f"device {DEVICE_IDS} not found; will keep looking")
                 return False
             try:
-                fd = open_device(dev_path)
-                log(f"opened {dev_path}")
+                if args.dry_run:  # only look, to show what this cooler would be sent
+                    protocol = device_protocol(dev_path) if dev_path else STATUS_REPORT
+                else:
+                    fd, protocol = open_device(dev_path)
+                    log(f"opened {dev_path} ({protocol})")
             except OSError as exc:
-                log(f"cannot open {dev_path}: {exc}")
+                problem(f"cannot open {dev_path}: {exc}")
                 return False
-        try:
-            os.write(fd, pkt)
+        frames = build_frames(protocol, usage, mhz, temp)
+        if args.verbose or args.dry_run:
+            log(f"usage={usage:5.1f}%  mhz={mhz:5d}  temp={temp:5.1f}C  ->  "
+                + " | ".join(frame.rstrip(b"\0").hex(" ") for frame in frames))
+        if args.dry_run:
             return True
+        try:
+            send_frames(fd, protocol, frames)
         except OSError as exc:
-            log(f"write failed ({exc}); will reopen device")
+            problem(f"write failed ({exc}); will reopen device")
             close_fd()
             return False
+        last_problem = None
+        return True
 
     rc = 0
     backoff = 1.0
     try:
+        _install_signal_handlers()
+        # Seed a first /proc/stat sample so usage is meaningful (tolerate a bad read).
+        try:
+            prev_times = read_cpu_times()
+        except (OSError, ValueError, IndexError):
+            pass
+        time.sleep(min(0.25, interval))
+
         if args.once:
             rc = 0 if one_cycle() else 1  # exactly one attempt, then exit (never hangs)
         else:
             while True:
                 if one_cycle():
                     backoff = 1.0
-                    time.sleep(args.interval)
+                    time.sleep(interval)
                 else:
                     time.sleep(backoff)  # back off on device-missing / read / write errors
                     backoff = min(backoff * 2, 15.0)
@@ -334,7 +585,18 @@ def _env_interval() -> float:
     try:
         return float(raw)
     except ValueError:
+        if raw.strip():
+            print(f"[aw5d-lcd] WARNING: AW5D_INTERVAL={raw!r} is not a number; "
+                  f"using {DEFAULT_INTERVAL}s", file=sys.stderr)
         return DEFAULT_INTERVAL
+
+
+def _try_temp(path: str) -> str:
+    """Describe the current reading of *path* (the diagnostics must never crash on it)."""
+    try:
+        return f"{read_temp_c(path):.1f} C"
+    except (OSError, ValueError) as exc:
+        return f"UNREADABLE ({exc})"
 
 
 def _check(label: str, state, detail: str = "", hint: str = "") -> bool:
@@ -348,6 +610,9 @@ def _check(label: str, state, detail: str = "", hint: str = "") -> bool:
 
 def doctor() -> int:
     """Run diagnostics and print a pass/fail report. Exit 1 if a critical check fails."""
+    import shutil
+    import subprocess
+
     print("aw5d-lcd doctor\n")
     ok = True
 
@@ -356,38 +621,50 @@ def doctor() -> int:
            f"{py} on {sys.platform}",
            "the driver needs Python 3.8+ (uses bytes.hex separator); please upgrade")
 
+    protocol = STATUS_REPORT
     dev = find_hidraw()
-    ok &= _check(f"cooler HID device {VENDOR_ID:04x}:{PRODUCT_ID:04x}", dev is not None,
+    ok &= _check(f"cooler HID device {DEVICE_IDS}", dev is not None,
                  dev or "NOT FOUND",
                  "is the cooler's USB header plugged in? check `lsusb | grep -i 3402`")
 
     if dev is not None:
+        try:
+            protocol = device_protocol(dev)
+            _check("display protocol", True, protocol)
+        except OSError as exc:
+            ok &= _check("display protocol", False, str(exc), "nothing will be sent to it")
         writable = os.access(dev, os.W_OK)
         ok &= _check(f"{dev} writable", writable, "yes" if writable else "PERMISSION DENIED",
                      f"install the udev rule (udev/99-aw5d-lcd.rules) or: sudo chmod 0666 {dev}")
 
     temp_input = find_cpu_temp_input()
+    temp = 0.0
     if temp_input:
-        _check("CPU temperature sensor", True, f"{temp_input} = {read_temp_c(temp_input):.1f} C")
+        try:
+            temp = read_temp_c(temp_input)
+            readable = True
+        except (OSError, ValueError):
+            readable = None
+        _check("CPU temperature sensor", readable, f"{temp_input} = {_try_temp(temp_input)}",
+               "the driver skips frames while this fails; try --temp-input with another sensor")
     else:
         _check("CPU temperature sensor", None, "not found",
-               "no k10temp/zenpower/coretemp; temp will read 0. Override with --temp-input")
+               f"no {'/'.join(_CPU_HWMON_NAMES)}; temp will read 0. Override with --temp-input")
 
     mhz = read_avg_mhz()
-    _check("CPU frequency (cpufreq)", True if mhz > 0 else None,
+    _check("CPU frequency", True if mhz > 0 else None,
            f"{mhz} MHz" if mhz else "unavailable (MHz will read 0; cosmetic)")
 
     try:
         read_cpu_times()
         _check("CPU usage (/proc/stat)", True, "readable")
-    except OSError:
-        _check("CPU usage (/proc/stat)", None, "unreadable (usage will read 0)")
+    except (OSError, ValueError, IndexError):
+        _check("CPU usage (/proc/stat)", None, "unreadable (no frames will be sent)")
 
-    temp = read_temp_c(temp_input) if temp_input else 0.0
-    print(f"[INFO] sample frame: {build_packet(0.0, mhz, temp)[:13].hex(' ')}")
+    for frame in build_frames(protocol, 0.0, mhz, temp):
+        print(f"[INFO] sample frame: {frame[:13].hex(' ')}")
 
     try:
-        import subprocess
         env = dict(os.environ)
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         state = subprocess.run(["systemctl", "--user", "is-active", "aw5d-lcd.service"],
@@ -395,8 +672,9 @@ def doctor() -> int:
         _check("systemd service aw5d-lcd", True if state == "active" else None,
                state or "not installed",
                "start it with `systemctl --user start aw5d-lcd`, or run the driver directly")
-    except Exception:
-        pass
+    except OSError:
+        _check("systemd service aw5d-lcd", None, "systemctl not available",
+               "without systemd, start `aw5d-lcd` from your init system or desktop autostart")
 
     launcher = shutil.which("aw5d-lcd")
     _check("aw5d-lcd command on PATH", True if launcher else None, launcher or "not found",
@@ -415,8 +693,10 @@ def self_update() -> int:
 
     Runs ONLY when you invoke ``aw5d-lcd self-update`` — nothing here is automatic.
     Refreshes a shallow git checkout (``~/.local/share/aw5d-lcd-src``, override with
-    ``AW5D_SRC_DIR``) and re-runs its ``install.sh``.
+    ``AW5D_SRC_DIR``) and re-runs its ``install.sh``.  Never deletes a directory it
+    did not create, and never discards local changes.
     """
+    import shutil
     import subprocess
 
     if not shutil.which("git"):
@@ -430,13 +710,20 @@ def self_update() -> int:
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
         if os.path.isdir(os.path.join(src, ".git")):
+            for query in (["status", "--porcelain"], ["rev-list", "origin/main..HEAD"]):
+                if subprocess.run(["git", "-C", src] + query,
+                                  stdout=subprocess.PIPE, check=True).stdout:
+                    print(f"[aw5d-lcd] {src} has local changes or commits, which updating would\n"
+                          "           discard. Move them elsewhere first, then retry.",
+                          file=sys.stderr)
+                    return 1
             print(f"[aw5d-lcd] updating {src}")
             subprocess.run(["git", "-C", src, "fetch", "--depth", "1", "-q", "origin", "main"],
                            check=True)
             subprocess.run(["git", "-C", src, "reset", "--hard", "-q", "origin/main"], check=True)
         else:
+            # git itself refuses to clone into a directory that already has content.
             print(f"[aw5d-lcd] cloning {REPO_URL} -> {src}")
-            shutil.rmtree(src, ignore_errors=True)
             subprocess.run(["git", "clone", "--depth", "1", "-q", REPO_URL, src], check=True)
 
         print("[aw5d-lcd] running installer")
@@ -444,7 +731,7 @@ def self_update() -> int:
         # Restart so the running service picks up the new code (install.sh won't restart an
         # already-active unit). Don't claim success if this fails — the old code keeps running.
         restart = subprocess.run(["systemctl", "--user", "restart", "aw5d-lcd.service"], env=env)
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, OSError) as exc:
         print(f"[aw5d-lcd] self-update failed: {exc}", file=sys.stderr)
         return 1
 
@@ -470,7 +757,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="seconds between frames (default: 1.0, or $AW5D_INTERVAL). The panel "
                         "refreshes ~1 Hz; values below ~0.5s add traffic with no visible benefit.")
     p.add_argument("-d", "--device", metavar="PATH",
-                   help="hidraw node to use (default: auto-detect 3402:0407)")
+                   help=f"hidraw node to use (default: auto-detect {DEVICE_IDS})")
     p.add_argument("--temp-input", metavar="PATH",
                    help="override the CPU temperature sysfs tempN_input path")
     p.add_argument("--once", action="store_true",
@@ -493,10 +780,10 @@ def main(argv=None) -> int:
     if args.command == "list" or args.list:
         dev = find_hidraw()
         temp_input = find_cpu_temp_input()
-        print(f"device       : {dev or 'NOT FOUND'}  ({VENDOR_ID:04x}:{PRODUCT_ID:04x})")
+        print(f"device       : {dev or 'NOT FOUND'}  ({DEVICE_IDS})")
         print(f"temp sensor  : {temp_input or 'NOT FOUND'}")
         if temp_input:
-            print(f"  current    : {read_temp_c(temp_input):.1f} C")
+            print(f"  current    : {_try_temp(temp_input)}")
         print(f"avg cpu mhz  : {read_avg_mhz()}")
         return 0
     return run(args)

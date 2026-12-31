@@ -1,7 +1,6 @@
 [Unit]
-Description=iBUYPOWER AW5D cooler LCD (CPU gauge from lm-sensors)
+Description=iBUYPOWER AW5D cooler LCD (CPU gauge)
 Documentation=https://github.com/claygorman/aw5d-linux
-After=graphical-session.target
 
 [Service]
 Type=simple
@@ -9,9 +8,24 @@ Type=simple
 # Optional config: set AW5D_INTERVAL (seconds between frames) in ~/.config/aw5d-lcd.env.
 # The '-' makes the file optional; default interval is 1s if it's absent.
 EnvironmentFile=-%h/.config/aw5d-lcd.env
-ExecStart=/usr/bin/python3 %h/.local/share/aw5d-lcd/aw5d_lcd.py
+# -I (isolated) keeps PYTHON* variables and user site-packages out of the daemon.
+ExecStart=/usr/bin/python3 -I %h/.local/share/aw5d-lcd/aw5d_lcd.py
 Restart=always
 RestartSec=3
+
+# Let the kernel batch our once-a-second wakeup with others, so idle cores sleep longer.
+TimerSlackNSec=50ms
+
+# Sandboxing. Only options that work in an unprivileged user manager, with no need for
+# user namespaces. The driver never touches the network, so the kernel enforces that.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
 
 [Install]
 WantedBy=default.target

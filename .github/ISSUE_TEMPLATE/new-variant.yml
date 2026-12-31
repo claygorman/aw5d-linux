@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping widen hardware support! Only `3402:0407` ("CoolerMaster")
-        is confirmed today. A couple of quick commands tell us everything we need.
+        Thanks for helping widen hardware support! `3402:0407` ("CoolerMaster")
+        and `3402:0406` ("Levelplay") are supported today. A couple of quick commands tell us everything we need.
   - type: input
     id: lsusb
     attributes:
       label: lsusb line
       description: "Output of: `lsusb | grep -i 3402`  (or the full line for your cooler)"
-      placeholder: "Bus 001 Device 005: ID 3402:0406 iBUYPOWER LiquidCooling(AW5)"
+      placeholder: "Bus 001 Device 005: ID 3402:0405 iBUYPOWER LiquidCooling(AW5)"
     validations:
       required: true
   - type: dropdown

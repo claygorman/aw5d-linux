@@ -1,4 +1,7 @@
-# iBUYPOWER AW5D AIO cooler LCD (USB 3402:0407) — let a non-root/lingering
+# iBUYPOWER AW5D AIO cooler LCD (USB 3402:0407 or 3402:0406) — let a non-root/lingering
 # service drive the round display. MODE 0666 so it works even with no active
-# login session; TAG uaccess additionally grants the seated user an ACL.
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3402", ATTRS{idProduct}=="0407", MODE="0666", TAG+="uaccess"
+# login session. (TAG+="uaccess" would do nothing here: it only takes effect in
+# rules files that sort before 73-seat-late.rules, and it needs a seated login.)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3402", ATTRS{idProduct}=="0407", MODE="0666"
+# 0406 also has a keyboard interface (0), so open up only its display interface (1).
+SUBSYSTEM=="hidraw", DEVPATH=="*:1.1/0003:3402:0406.*", MODE="0666"

@@ -26,7 +26,8 @@ straight from the Linux kernel — so the screen just works, natively.
 ![the AW5D LCD driven from Linux](pictures/aw5d-lcd-on-linux.jpg)
 
 > Status: **working** on an iBUYPOWER unit (`3402:0407`, "CoolerMaster" variant)
-> on a Ryzen 7 7800X3D / Bazzite box. The three real readouts — temperature,
+> on a Ryzen 7 7800X3D / Bazzite box. The "Levelplay" variant (`3402:0406`) is
+> supported too, see [its protocol](RESEARCH.md#the-0x0406-variant). The three real readouts — temperature,
 > usage, clock — are exact. Contributions/other variants welcome.
 
 ## Why this exists
@@ -38,6 +39,9 @@ The full reverse-engineering story and the byte-level protocol are in
 [**RESEARCH.md**](RESEARCH.md).
 
 ## How it works (short version)
+
+*(This is the `3402:0407`. The `3402:0406` gets the same readings as five pages of
+feature report `0x07`; the driver picks the right one by itself.)*
 
 Each ~1 s the driver writes HID **output report `0x10`** (64 bytes) to the
 cooler's `hidraw` node:
@@ -56,12 +60,13 @@ cooler's `hidraw` node:
 
 There is **no handshake, wake, or init packet** — you open the device and write.
 Sensors come from sysfs: `k10temp` (Tctl) for temperature, `/proc/stat` for
-usage, `cpufreq` for the average core clock. Everything is Python 3 standard
+usage, `cpufreq` for the average core clock (or `/proc/cpuinfo` if there is no
+cpufreq driver). Everything is Python 3 standard
 library — no pip dependencies.
 
 ## Requirements
 
-- Linux with the cooler on USB (`lsusb` shows `ID 3402:0407`)
+- Linux with the cooler on USB (`lsusb` shows `ID 3402:0407` or `ID 3402:0406`)
 - Python 3.8+
 - An AMD Ryzen box for the temperature sensor out of the box (`k10temp` /
   `zenpower`); Intel `coretemp` is also probed. Any CPU works if you point
@@ -89,6 +94,11 @@ lingering — so the screen updates on boot and keeps going even if you never lo
 graphically (or your compositor crashes to the desktop).
 
 Uninstall with `./install.sh --uninstall` (or `just uninstall`).
+
+**No systemd?** (Alpine, Void, Artix, Gentoo/OpenRC…) The installer still sets up the
+driver, the `aw5d-lcd` command and the udev rule, then leaves starting it to you: have your
+init system or desktop autostart run `~/.local/bin/aw5d-lcd`. The installer needs `bash`,
+plus `sudo` or `doas` for the udev rule.
 
 ### Bazzite / SteamOS / atomic distros
 
@@ -137,6 +147,9 @@ aw5d-lcd --verbose
 
 Useful flags: `--interval SECONDS`, `--device /dev/hidrawN`,
 `--temp-input /sys/class/hwmon/hwmonN/tempN_input`, `--version`.
+
+`--device` only accepts a `hidraw` node from this cooler's vendor (`3402`) that declares a display report the driver knows, because
+`hidrawN` numbers move around and yesterday's cooler can be today's keyboard.
 
 On Bazzite/SteamOS the same actions are available via `just` — `just doctor`,
 `just list`, `just logs`, `just set-interval 2`.
@@ -195,6 +208,10 @@ curl -fsSL https://raw.githubusercontent.com/claygorman/aw5d-linux/main/bootstra
 git pull && ./install.sh          # or:  just update
 ```
 
+All three restart the service on the new code. The first two keep a checkout in
+`~/.local/share/aw5d-lcd-src` (override with `AW5D_SRC_DIR`) and stop rather than touch a
+directory that holds anything else, or local changes.
+
 Your `~/.config/aw5d-lcd.env` (interval, etc.) is never overwritten, so your settings
 survive updates. To pin a version, just don't run the update — or check out a tag
 (`git checkout v1.0.0`).
@@ -204,16 +221,24 @@ survive updates. To pin a version, just don't run the update — or check out a 
 The udev rule (`udev/99-aw5d-lcd.rules`) sets the AW5D's `hidraw` node to `0666`
 so a non-root (and lingering, session-less) service can drive it. It's an
 internal cooler display, not a security boundary; adjust the mode/group if your
-threat model differs.
+threat model differs. In practice `0666` means any program or user on the machine can
+write to the cooler's display controller.
+
+The service itself runs sandboxed: no new privileges, no namespaces, and no network
+sockets (see [`systemd/aw5d-lcd.service`](systemd/aw5d-lcd.service)).
 
 ## Contributing
 
 Contributions welcome — especially **reports for other AW5-family variants**
-(`1029` / `1030`, or anything that isn't `3402:0407`). See
+(`3402:0405`, or anything that isn't `3402:0407` or `3402:0406`). See
 [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a variant and the clean-room rule,
 and [RESEARCH.md](RESEARCH.md) for the protocol and how it was reverse-engineered.
 
 ## Prior art / thanks
+
+[`SeasonalNet/aw5d-linux`](https://github.com/SeasonalNet/aw5d-linux) is a separate Go project
+for the `3402:0406`. Its published protocol notes made support for that variant possible here
+(our implementation is independent; no code was copied).
 
 Same idea, other vendors — invaluable references while figuring this out:
 
