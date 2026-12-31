@@ -47,6 +47,7 @@ import argparse
 import errno
 import fcntl
 import glob
+import math
 import os
 import re
 import signal
@@ -73,6 +74,7 @@ PAGED_REPORT = "feature report 0x07"
 
 __version__ = "1.2.0"
 REPO_URL = "https://github.com/claygorman/aw5d-linux"
+CHANNELS = ("stable", "main")  # what self-update installs: the latest release, or main
 
 # The cooler's firmware re-renders the gauge at ~1 Hz, so ~1s is the natural cadence.
 DEFAULT_INTERVAL = 1.0
@@ -323,17 +325,24 @@ def build_packet(usage: float, mhz: int, temp: float) -> bytes:
     return bytes(pkt)
 
 
+# The reading at which a gauge is empty and full.
+TEMP_RANGE = (20.0, 100.0)    # C, blue arc
+CLOCK_RANGE = (0.0, 6000.0)   # MHz, orange bar
+
+
 def _notches(value: float, low: float, high: float, notches: int) -> int:
     """Scale *value* within low..high to a gauge level of 0..notches."""
     return max(0, min(notches, int(round((value - low) / (high - low) * notches))))
 
 
-def build_pages(usage: float, mhz: int, temp: float) -> list[bytes]:
+def build_pages(usage: float, mhz: int, temp: float,
+                temp_range=TEMP_RANGE, clock_range=CLOCK_RANGE) -> list[bytes]:
     """Build the five report-0x07 pages that make up one refresh of a 3402:0406.
 
     Byte 1 is the page number.  Numbers are sent as one decimal digit per byte (the panel
     reads the low nibble), so temperature and usage stop at 99.  The gauges and the fan
-    icon are cosmetic: their scales are ours, chosen to look sensible.
+    icon are cosmetic: their scales are ours, chosen to look sensible, and the temperature
+    and clock ones can be changed (see ``_env_range``).
     """
     u = max(0, min(100, int(round(usage))))
     m = max(0, min(9999, int(round(mhz))))
@@ -346,22 +355,27 @@ def build_pages(usage: float, mhz: int, temp: float) -> list[bytes]:
 
     pages[0][3], pages[0][4] = divmod(t, 10)         # temperature: the big number
     pages[0][5] = (load // 10) << 4                  # copy of the usage tens digit
-    pages[0][7] = _notches(t, 20, 100, 12)           # blue arc
+    pages[0][7] = _notches(t, *temp_range, 12)       # blue arc
     pages[1][3], pages[1][4] = divmod(load, 10)      # usage %
     pages[1][6] = _notches(u, 0, 100, 6)             # green usage bar
     pages[1][7] = 0x01                               # constant, meaning unknown
     pages[2][3], pages[2][4] = 0x02, 0x04            # constants, meaning unknown
     pages[3][2:6] = bytes(int(d) for d in f"{m:04d}")  # clock, MHz
-    pages[3][6] = _notches(m, 0, 6000, 9)            # orange clock bar
+    pages[3][6] = _notches(m, *clock_range, 9)       # orange clock bar
     pages[4][3], pages[4][4] = 0x09, 0x09            # constants, meaning unknown
     pages[4][6] = min(4, 1 + u // 25)                # fan icon speed, 1 (slow) to 4 (fast)
     return [bytes(page) for page in pages]
 
 
-def build_frames(protocol: str, usage: float, mhz: int, temp: float) -> list[bytes]:
-    """Build everything that has to be sent for one refresh."""
+def build_frames(protocol: str, usage: float, mhz: int, temp: float,
+                 temp_range=TEMP_RANGE, clock_range=CLOCK_RANGE) -> list[bytes]:
+    """Build everything that has to be sent for one refresh.
+
+    The ranges only apply to the paged protocol: how the 0407's gauge bytes map to what its
+    panel draws isn't known well enough to scale them.
+    """
     if protocol == PAGED_REPORT:
-        return build_pages(usage, mhz, temp)
+        return build_pages(usage, mhz, temp, temp_range, clock_range)
     return [build_packet(usage, mhz, temp)]
 
 
@@ -453,6 +467,8 @@ def _checked_interval(interval: float) -> float:
 
 def run(args: argparse.Namespace) -> int:
     interval = _checked_interval(args.interval)
+    temp_range = _env_range("TEMP", TEMP_RANGE)
+    clock_range = _env_range("CLOCK", CLOCK_RANGE)
 
     fd = -1
     protocol = STATUS_REPORT
@@ -528,10 +544,14 @@ def run(args: argparse.Namespace) -> int:
                 else:
                     fd, protocol = open_device(dev_path)
                     log(f"opened {dev_path} ({protocol})")
+                    if protocol != PAGED_REPORT and (temp_range, clock_range) != (TEMP_RANGE,
+                                                                                  CLOCK_RANGE):
+                        log("NOTE: the AW5D_TEMP_* and AW5D_CLOCK_* gauge ranges have no effect "
+                            "on this cooler model yet")
             except OSError as exc:
                 problem(f"cannot open {dev_path}: {exc}")
                 return False
-        frames = build_frames(protocol, usage, mhz, temp)
+        frames = build_frames(protocol, usage, mhz, temp, temp_range, clock_range)
         if args.verbose or args.dry_run:
             log(f"usage={usage:5.1f}%  mhz={mhz:5d}  temp={temp:5.1f}C  ->  "
                 + " | ".join(frame.rstrip(b"\0").hex(" ") for frame in frames))
@@ -589,6 +609,28 @@ def _env_interval() -> float:
             print(f"[aw5d-lcd] WARNING: AW5D_INTERVAL={raw!r} is not a number; "
                   f"using {DEFAULT_INTERVAL}s", file=sys.stderr)
         return DEFAULT_INTERVAL
+
+
+def _env_range(name: str, default):
+    """Gauge range from ``AW5D_<name>_MIN`` / ``_MAX``; either may be left out."""
+    ends = []
+    for end, fallback in zip(("MIN", "MAX"), default):
+        var = f"AW5D_{name}_{end}"
+        raw = os.environ.get(var, "").strip()
+        try:
+            value = float(raw) if raw else fallback
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value):
+            log(f"WARNING: {var}={raw!r} is not a number; "
+                f"using {default[0]:g} to {default[1]:g} for this gauge")
+            return default
+        ends.append(value)
+    if ends[0] >= ends[1]:
+        log(f"WARNING: AW5D_{name}_MIN ({ends[0]:g}) must be below AW5D_{name}_MAX ({ends[1]:g}); "
+            f"using {default[0]:g} to {default[1]:g} for this gauge")
+        return default
+    return tuple(ends)
 
 
 def _try_temp(path: str) -> str:
@@ -688,8 +730,21 @@ def doctor() -> int:
     return 1
 
 
-def self_update() -> int:
-    """Manually update to the latest release, then reinstall + restart the service.
+def _latest_release(remote: str, cwd=None):
+    """Highest ``vX.Y.Z`` tag of *remote*, or None. Pre-release tags (``v2.0.0-rc1``) don't count."""
+    import subprocess
+    out = subprocess.run(["git", "ls-remote", "--tags", "--refs", remote, "v*"], cwd=cwd,
+                         stdout=subprocess.PIPE, check=True).stdout.decode()
+    versions = re.findall(r"refs/tags/v(\d+)\.(\d+)\.(\d+)$", out, re.MULTILINE)
+    if not versions:
+        return None
+    return "v" + ".".join(max(versions, key=lambda v: tuple(map(int, v))))
+
+
+def self_update(channel: str = "stable") -> int:
+    """Manually update, then reinstall + restart the service.
+
+    *channel* is ``stable`` (the latest release) or ``main`` (unreleased development code).
 
     Runs ONLY when you invoke ``aw5d-lcd self-update`` — nothing here is automatic.
     Refreshes a shallow git checkout (``~/.local/share/aw5d-lcd-src``, override with
@@ -705,26 +760,49 @@ def self_update() -> int:
               f"  curl -fsSL {raw}/main/bootstrap.sh | bash", file=sys.stderr)
         return 1
 
+    if channel not in CHANNELS:
+        print(f"[aw5d-lcd] unknown AW5D_CHANNEL {channel!r}; use {' or '.join(CHANNELS)}",
+              file=sys.stderr)
+        return 1
+
     src = os.environ.get("AW5D_SRC_DIR") or os.path.expanduser("~/.local/share/aw5d-lcd-src")
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
-        if os.path.isdir(os.path.join(src, ".git")):
-            for query in (["status", "--porcelain"], ["rev-list", "origin/main..HEAD"]):
+        existing = os.path.isdir(os.path.join(src, ".git"))
+        if existing:
+            # A checkout is on main or on a release tag, so "local" means in neither.
+            for query in (["status", "--porcelain"],
+                          ["rev-list", "HEAD", "--not", "--remotes", "--tags"]):
                 if subprocess.run(["git", "-C", src] + query,
                                   stdout=subprocess.PIPE, check=True).stdout:
                     print(f"[aw5d-lcd] {src} has local changes or commits, which updating would\n"
                           "           discard. Move them elsewhere first, then retry.",
                           file=sys.stderr)
                     return 1
-            print(f"[aw5d-lcd] updating {src}")
-            subprocess.run(["git", "-C", src, "fetch", "--depth", "1", "-q", "origin", "main"],
-                           check=True)
-            subprocess.run(["git", "-C", src, "reset", "--hard", "-q", "origin/main"], check=True)
+        elif os.path.isdir(src) and os.listdir(src):
+            print(f"[aw5d-lcd] {src} already exists and is not an empty directory", file=sys.stderr)
+            return 1
+
+        version = "main"
+        if channel == "stable":
+            version = _latest_release("origin", src) if existing else _latest_release(REPO_URL)
+            if not version:
+                print("[aw5d-lcd] no release found; try: aw5d-lcd self-update --channel main",
+                      file=sys.stderr)
+                return 1
+
+        if existing:
+            print(f"[aw5d-lcd] updating {src} to {version}")
+            ref = f"refs/tags/{version}" if channel == "stable" else "refs/remotes/origin/main"
+            remote_ref = ref if channel == "stable" else "refs/heads/main"
+            subprocess.run(["git", "-C", src, "fetch", "--depth", "1", "-q", "origin",
+                            f"+{remote_ref}:{ref}"], check=True)
+            subprocess.run(["git", "-C", src, "reset", "--hard", "-q", ref], check=True)
         else:
-            # git itself refuses to clone into a directory that already has content.
-            print(f"[aw5d-lcd] cloning {REPO_URL} -> {src}")
-            subprocess.run(["git", "clone", "--depth", "1", "-q", REPO_URL, src], check=True)
+            print(f"[aw5d-lcd] cloning {REPO_URL} ({version}) -> {src}")
+            subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "--depth", "1", "-q",
+                            "--branch", version, REPO_URL, src], check=True)
 
         print("[aw5d-lcd] running installer")
         subprocess.run(["bash", os.path.join(src, "install.sh")], env=env, check=True)
@@ -740,7 +818,7 @@ def self_update() -> int:
               "           still be on the old code. Restart it: systemctl --user restart aw5d-lcd",
               file=sys.stderr)
         return 1
-    print("[aw5d-lcd] up to date. (manual only — aw5d-lcd never auto-updates.)")
+    print(f"[aw5d-lcd] now on {version}. (manual only — aw5d-lcd never auto-updates.)")
     return 0
 
 
@@ -760,6 +838,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help=f"hidraw node to use (default: auto-detect {DEVICE_IDS})")
     p.add_argument("--temp-input", metavar="PATH",
                    help="override the CPU temperature sysfs tempN_input path")
+    p.add_argument("--channel", choices=CHANNELS,
+                   default=os.environ.get("AW5D_CHANNEL") or "stable",
+                   help="what self-update installs: stable = latest release (default, or "
+                        "$AW5D_CHANNEL), main = unreleased development code")
     p.add_argument("--once", action="store_true",
                    help="send a single frame and exit (for testing)")
     p.add_argument("--dry-run", action="store_true",
@@ -774,7 +856,7 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.command == "self-update":
-        return self_update()
+        return self_update(args.channel)
     if args.command == "doctor":
         return doctor()
     if args.command == "list" or args.list:

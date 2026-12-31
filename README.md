@@ -186,6 +186,15 @@ systemctl --user restart aw5d-lcd
 #    systemctl --user edit aw5d-lcd   → add [Service] / blank ExecStart= / new ExecStart=…
 ```
 
+**Gauge ranges** (`3402:0406` only for now) — the reading at which each gauge is empty and full.
+They only change how the gauges are drawn; the numbers are always exact. Set any of them in
+`~/.config/aw5d-lcd.env` and restart the service:
+
+| Setting | Default | Gauge |
+|---|---|---|
+| `AW5D_TEMP_MIN` / `AW5D_TEMP_MAX` | `20` / `100` °C | blue temperature arc |
+| `AW5D_CLOCK_MIN` / `AW5D_CLOCK_MAX` | `0` / `6000` MHz | orange clock bar |
+
 `install.sh` drops a commented `~/.config/aw5d-lcd.env` for you (see
 [`aw5d-lcd.env.example`](aw5d-lcd.env.example)); it's never overwritten on re-install.
 
@@ -198,15 +207,19 @@ systemctl --user restart aw5d-lcd
 > network **only** when you run it. You update **only** when *you* choose to.
 
 ```sh
-# Easiest — the built-in manual updater (fetches latest, reinstalls, restarts the service):
+# Easiest — the built-in manual updater (latest release, reinstalls, restarts the service):
 aw5d-lcd self-update
 
 # Or re-run the one-liner:
 curl -fsSL https://raw.githubusercontent.com/claygorman/aw5d-linux/main/bootstrap.sh | bash
 
-# Or from a clone:
+# Or from a clone (this follows main, not releases):
 git pull && ./install.sh          # or:  just update
 ```
+
+The first two install the **latest release**. To try unreleased code from `main`, use
+`aw5d-lcd self-update --channel main`, or put `AW5D_CHANNEL=main` before `bash` in the one-liner;
+the next plain `self-update` goes back to the latest release.
 
 All three restart the service on the new code. The first two keep a checkout in
 `~/.local/share/aw5d-lcd-src` (override with `AW5D_SRC_DIR`) and stop rather than touch a
