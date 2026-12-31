@@ -5,6 +5,14 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-31
+
+### Changed
+- **The `3402:0406` gauges use the official scales by default**: 20 to 90 °C for the temperature
+  arc and 800 to 5000 MHz for the clock bar, as in the vendor's Nexus 3.1.14 app. Found and tested
+  on real hardware by @DragosMocrii (#2). For the old scales, set `AW5D_TEMP_MAX=100`,
+  `AW5D_CLOCK_MIN=0` and `AW5D_CLOCK_MAX=6000`.
+
 ## [1.3.0] - 2026-12-31
 
 ### Added
@@ -135,7 +143,8 @@ Initial public release.
   variant" issue form, and `CODEOWNERS`.
 - Full reverse-engineering writeup and validated protocol in `RESEARCH.md`.
 
-[Unreleased]: https://github.com/claygorman/aw5d-linux/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/claygorman/aw5d-linux/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/claygorman/aw5d-linux/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/claygorman/aw5d-linux/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/claygorman/aw5d-linux/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/claygorman/aw5d-linux/compare/v1.1.1...v1.1.2

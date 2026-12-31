@@ -192,8 +192,8 @@ They only change how the gauges are drawn; the numbers are always exact. Set any
 
 | Setting | Default | Gauge |
 |---|---|---|
-| `AW5D_TEMP_MIN` / `AW5D_TEMP_MAX` | `20` / `100` °C | blue temperature arc |
-| `AW5D_CLOCK_MIN` / `AW5D_CLOCK_MAX` | `0` / `6000` MHz | orange clock bar |
+| `AW5D_TEMP_MIN` / `AW5D_TEMP_MAX` | `20` / `90` °C | blue temperature arc |
+| `AW5D_CLOCK_MIN` / `AW5D_CLOCK_MAX` | `800` / `5000` MHz | orange clock bar |
 
 `install.sh` drops a commented `~/.config/aw5d-lcd.env` for you (see
 [`aw5d-lcd.env.example`](aw5d-lcd.env.example)); it's never overwritten on re-install.
