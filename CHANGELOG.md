@@ -5,6 +5,8 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-31
+
 ### Fixed
 - **`self-update` and `bootstrap.sh` no longer delete or reset your files.** With `AW5D_SRC_DIR`
   pointing at a directory that wasn't a git checkout, both ran `rm -rf` on it; pointing at a
@@ -122,7 +124,8 @@ Initial public release.
   variant" issue form, and `CODEOWNERS`.
 - Full reverse-engineering writeup and validated protocol in `RESEARCH.md`.
 
-[Unreleased]: https://github.com/claygorman/aw5d-linux/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/claygorman/aw5d-linux/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/claygorman/aw5d-linux/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/claygorman/aw5d-linux/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/claygorman/aw5d-linux/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/claygorman/aw5d-linux/compare/v1.0.0...v1.1.0

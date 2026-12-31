@@ -71,7 +71,7 @@ PAGE_GAP = 0.015       # seconds between those pages
 STATUS_REPORT = "output report 0x10"
 PAGED_REPORT = "feature report 0x07"
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 REPO_URL = "https://github.com/claygorman/aw5d-linux"
 
 # The cooler's firmware re-renders the gauge at ~1 Hz, so ~1s is the natural cadence.
