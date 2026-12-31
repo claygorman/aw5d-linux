@@ -202,7 +202,8 @@ sent 15 ms apart. Byte 0 is the report ID `07`, byte 1 the page number, and unli
 | 4 | 6 | fan icon: 0 still, 1–4 increasingly fast, 5 still with all blades lit |
 
 Numbers are one decimal digit per byte (the panel reads the low nibble), so usage and temperature
-stop at 99. How readings map to gauge levels is the host's choice; the scales here are our own.
+stop at 99. How readings map to gauge levels is the host's choice; the vendor's app (Nexus 3.1.14) uses
+20–90 °C, 0–100 % and 800–5000 MHz, and so does the driver (found by @DragosMocrii, #2).
 
 This table comes from the [protocol notes](https://github.com/SeasonalNet/aw5d-linux/blob/main/docs/protocol.md)
 of SeasonalNet/aw5d-linux, tested by its author on a real unit, and matches the descriptors above.

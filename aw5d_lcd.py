@@ -72,7 +72,7 @@ PAGE_GAP = 0.015       # seconds between those pages
 STATUS_REPORT = "output report 0x10"
 PAGED_REPORT = "feature report 0x07"
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 REPO_URL = "https://github.com/claygorman/aw5d-linux"
 CHANNELS = ("stable", "main")  # what self-update installs: the latest release, or main
 
@@ -325,9 +325,9 @@ def build_packet(usage: float, mhz: int, temp: float) -> bytes:
     return bytes(pkt)
 
 
-# The reading at which a gauge is empty and full.
-TEMP_RANGE = (20.0, 100.0)    # C, blue arc
-CLOCK_RANGE = (0.0, 6000.0)   # MHz, orange bar
+# The reading at which a gauge is empty and full; these are the vendor app's own scales.
+TEMP_RANGE = (20.0, 90.0)       # C, blue arc
+CLOCK_RANGE = (800.0, 5000.0)   # MHz, orange bar
 
 
 def _notches(value: float, low: float, high: float, notches: int) -> int:
@@ -341,8 +341,8 @@ def build_pages(usage: float, mhz: int, temp: float,
 
     Byte 1 is the page number.  Numbers are sent as one decimal digit per byte (the panel
     reads the low nibble), so temperature and usage stop at 99.  The gauges and the fan
-    icon are cosmetic: their scales are ours, chosen to look sensible, and the temperature
-    and clock ones can be changed (see ``_env_range``).
+    icon are cosmetic: the gauge scales match the vendor app, and the temperature and clock
+    ones can be changed (see ``_env_range``).  The fan icon's is our own.
     """
     u = max(0, min(100, int(round(usage))))
     m = max(0, min(9999, int(round(mhz))))

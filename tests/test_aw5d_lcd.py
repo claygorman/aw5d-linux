@@ -113,10 +113,10 @@ class GaugeRangeTest(unittest.TestCase):
                     os.environ[n] = saved[n]
 
     def test_defaults_and_either_end_alone(self):
-        self.assertEqual(self.read(), ((20.0, 100.0), ""))
-        self.assertEqual(self.read(AW5D_TEMP_MIN=""), ((20.0, 100.0), ""))
-        self.assertEqual(self.read(AW5D_TEMP_MAX="90"), ((20.0, 90.0), ""))
-        self.assertEqual(self.read(AW5D_TEMP_MIN="30.5"), ((30.5, 100.0), ""))
+        self.assertEqual(self.read(), ((20.0, 90.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MIN=""), ((20.0, 90.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MAX="80"), ((20.0, 80.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MIN="30.5"), ((30.5, 90.0), ""))
 
     def test_unusable_values_warn_and_use_the_default(self):
         for env in ({"AW5D_TEMP_MAX": "hot"}, {"AW5D_TEMP_MAX": "nan"}, {"AW5D_TEMP_MIN": "-inf"},
@@ -127,16 +127,16 @@ class GaugeRangeTest(unittest.TestCase):
 
     def test_ranges_move_the_gauges_but_not_the_numbers(self):
         normal = a.build_frames(a.PAGED_REPORT, 50, 5000, 90)
-        custom = a.build_frames(a.PAGED_REPORT, 50, 5000, 90, (20, 90), (800, 5000))
-        self.assertEqual((normal[0][7], normal[3][6]), (10, 8))
-        self.assertEqual((custom[0][7], custom[3][6]), (12, 9))
+        custom = a.build_frames(a.PAGED_REPORT, 50, 5000, 90, (20, 100), (0, 6000))
+        self.assertEqual((normal[0][7], normal[3][6]), (12, 9))
+        self.assertEqual((custom[0][7], custom[3][6]), (10, 8))
         self.assertEqual(custom[0][:7], normal[0][:7])
         self.assertEqual(custom[3][:6], normal[3][:6])
-        low = a.build_frames(a.PAGED_REPORT, 50, 500, 10, (20, 90), (800, 5000))
+        low = a.build_frames(a.PAGED_REPORT, 50, 500, 10)
         self.assertEqual((low[0][7], low[3][6]), (0, 0))
 
     def test_0407_frame_is_unaffected(self):
-        self.assertEqual(a.build_frames(a.STATUS_REPORT, 50, 5000, 90, (20, 90), (800, 5000)),
+        self.assertEqual(a.build_frames(a.STATUS_REPORT, 50, 5000, 90, (20, 100), (0, 6000)),
                          [a.build_packet(50, 5000, 90)])
 
 
