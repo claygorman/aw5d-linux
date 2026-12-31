@@ -98,6 +98,48 @@ class BuildPagesTest(unittest.TestCase):
         self.assertEqual(pages[0][3:5] + pages[1][3:5] + pages[3][2:6], b"\x09" * 8)
 
 
+class GaugeRangeTest(unittest.TestCase):
+    def read(self, **env):
+        names = ["AW5D_TEMP_MIN", "AW5D_TEMP_MAX"]
+        saved = {n: os.environ.pop(n, None) for n in names}
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                return a._env_range("TEMP", a.TEMP_RANGE), out.getvalue()
+        finally:
+            for n in names:
+                os.environ.pop(n, None)
+                if saved[n] is not None:
+                    os.environ[n] = saved[n]
+
+    def test_defaults_and_either_end_alone(self):
+        self.assertEqual(self.read(), ((20.0, 100.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MIN=""), ((20.0, 100.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MAX="90"), ((20.0, 90.0), ""))
+        self.assertEqual(self.read(AW5D_TEMP_MIN="30.5"), ((30.5, 100.0), ""))
+
+    def test_unusable_values_warn_and_use_the_default(self):
+        for env in ({"AW5D_TEMP_MAX": "hot"}, {"AW5D_TEMP_MAX": "nan"}, {"AW5D_TEMP_MIN": "-inf"},
+                    {"AW5D_TEMP_MIN": "100"}, {"AW5D_TEMP_MIN": "80", "AW5D_TEMP_MAX": "40"}):
+            value, out = self.read(**env)
+            self.assertEqual(value, a.TEMP_RANGE, env)
+            self.assertIn("WARNING", out, env)
+
+    def test_ranges_move_the_gauges_but_not_the_numbers(self):
+        normal = a.build_frames(a.PAGED_REPORT, 50, 5000, 90)
+        custom = a.build_frames(a.PAGED_REPORT, 50, 5000, 90, (20, 90), (800, 5000))
+        self.assertEqual((normal[0][7], normal[3][6]), (10, 8))
+        self.assertEqual((custom[0][7], custom[3][6]), (12, 9))
+        self.assertEqual(custom[0][:7], normal[0][:7])
+        self.assertEqual(custom[3][:6], normal[3][:6])
+        low = a.build_frames(a.PAGED_REPORT, 50, 500, 10, (20, 90), (800, 5000))
+        self.assertEqual((low[0][7], low[3][6]), (0, 0))
+
+    def test_0407_frame_is_unaffected(self):
+        self.assertEqual(a.build_frames(a.STATUS_REPORT, 50, 5000, 90, (20, 90), (800, 5000)),
+                         [a.build_packet(50, 5000, 90)])
+
+
 class SendFramesTest(unittest.TestCase):
     def test_pages_go_out_in_order_as_feature_reports(self):
         calls = []
@@ -499,6 +541,85 @@ class UpdateSafetyTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-q", "-m", "local work")
         self.assert_refused(b"has local changes or commits")  # unpushed commit
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "needs git and bash")
+class UpdateChannelTest(unittest.TestCase):
+    """Both updaters against a local stand-in for the GitHub repo."""
+
+    COMMANDS = UpdateSafetyTest.COMMANDS
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.remote = os.path.join(self.tmp, "remote")
+        self.git(self.tmp, "init", "-q", self.remote)
+        self.git(self.remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        for tag in ("v1.9.0", "v1.10.0", "v2.0.0-rc1"):
+            self.commit(tag)
+            self.git(self.remote, "tag", tag)
+        self.commit("main")
+        fake_bin = os.path.join(self.tmp, "bin")
+        os.mkdir(fake_bin)
+        with open(os.path.join(fake_bin, "systemctl"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(fh.name, 0o755)
+        self.env = dict(os.environ, HOME=self.tmp, GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0=f"url.file://{self.remote}.insteadOf",
+                        GIT_CONFIG_VALUE_0=a.REPO_URL,
+                        PATH=fake_bin + os.pathsep + os.environ["PATH"])
+        self.env.pop("AW5D_CHANNEL", None)
+
+    def git(self, cwd, *args):
+        subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def commit(self, version):
+        with open(os.path.join(self.remote, "install.sh"), "w") as fh:
+            fh.write(f'echo {version} > "$AW5D_SRC_DIR.installed"\n')
+        self.git(self.remote, "add", ".")
+        self.git(self.remote, "commit", "-q", "-m", version)
+
+    def update(self, cmd, src, channel=None):
+        env = dict(self.env, AW5D_SRC_DIR=src)
+        if channel:
+            env["AW5D_CHANNEL"] = channel
+        res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(res.returncode, 0, res.stdout.decode())
+        with open(src + ".installed") as fh:
+            return fh.read().strip()
+
+    def test_release_by_default_and_switching_channels(self):
+        for n, cmd in enumerate(self.COMMANDS):
+            src = os.path.join(self.tmp, f"src{n}")
+            self.assertEqual(self.update(cmd, src), "v1.10.0")          # fresh; not 1.9 or the rc
+            self.assertEqual(self.update(cmd, src), "v1.10.0")          # already there
+            self.assertEqual(self.update(cmd, src, "main"), "main")
+            self.assertEqual(self.update(cmd, src), "v1.10.0")          # and back
+
+    def test_checkout_made_by_an_older_version_moves_to_the_release(self):
+        for n, cmd in enumerate(self.COMMANDS):
+            src = os.path.join(self.tmp, f"old{n}")
+            subprocess.run(["git", "clone", "--depth", "1", "-q", a.REPO_URL, src],
+                           env=self.env, check=True)
+            self.assertEqual(self.update(cmd, src), "v1.10.0")
+
+    def test_new_release_is_picked_up(self):
+        srcs = [os.path.join(self.tmp, f"new{n}") for n in range(len(self.COMMANDS))]
+        for cmd, src in zip(self.COMMANDS, srcs):
+            self.update(cmd, src)
+        self.commit("v1.11.0")
+        self.git(self.remote, "tag", "v1.11.0")
+        for cmd, src in zip(self.COMMANDS, srcs):
+            self.assertEqual(self.update(cmd, src), "v1.11.0")
+
+    def test_unknown_channel_is_refused(self):
+        for cmd in self.COMMANDS:
+            env = dict(self.env, AW5D_SRC_DIR=os.path.join(self.tmp, "x"), AW5D_CHANNEL="beta")
+            res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(b"beta", res.stdout)
 
 
 if __name__ == "__main__":

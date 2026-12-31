@@ -5,6 +5,15 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+- **Gauge ranges are configurable** on the `3402:0406`: `AW5D_TEMP_MIN`, `AW5D_TEMP_MAX`,
+  `AW5D_CLOCK_MIN` and `AW5D_CLOCK_MAX` set where the temperature arc and clock bar are empty
+  and full. The defaults are unchanged. The `3402:0407` ignores them for now.
+
+### Changed
+- **`self-update` and `bootstrap.sh` install the latest release** instead of whatever is on
+  `main`. Use `self-update --channel main`, or `AW5D_CHANNEL=main` for either, to follow `main`.
+
 ## [1.2.0] - 2026-12-31
 
 ### Fixed
