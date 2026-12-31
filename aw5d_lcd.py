@@ -72,7 +72,7 @@ PAGE_GAP = 0.015       # seconds between those pages
 STATUS_REPORT = "output report 0x10"
 PAGED_REPORT = "feature report 0x07"
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 REPO_URL = "https://github.com/claygorman/aw5d-linux"
 CHANNELS = ("stable", "main")  # what self-update installs: the latest release, or main
 
